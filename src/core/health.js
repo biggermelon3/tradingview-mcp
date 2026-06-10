@@ -159,6 +159,46 @@ export async function uiState() {
   return { success: true, ...state };
 }
 
+/**
+ * Run a PowerShell script via EncodedCommand (base64 UTF-16LE) to avoid all
+ * shell quote-escaping pitfalls. Windows-only helper. Returns stdout as a string.
+ */
+function runPowerShell(script, timeout = 15000) {
+  const encoded = Buffer.from(script, 'utf16le').toString('base64');
+  // Ignore stderr so PowerShell's progress/CLIXML stream and module-load notices
+  // don't leak to the caller; only stdout (our JSON / command output) is returned.
+  return execSync(`powershell -NoProfile -NonInteractive -EncodedCommand ${encoded}`, {
+    timeout,
+    stdio: ['ignore', 'pipe', 'ignore'],
+  }).toString();
+}
+
+/**
+ * Detect a Microsoft Store (MSIX) install of TradingView on Windows.
+ * Store apps have no plain .exe on PATH, so the normal path search misses them.
+ * Returns { exe, packageFamilyName, appId, version } or null.
+ */
+function detectWindowsStorePackage() {
+  try {
+    const script = `
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+$p = Get-AppxPackage *TradingView* | Select-Object -First 1
+if (-not $p) { return }
+$app = (Get-AppxPackageManifest -Package $p.PackageFullName).Package.Applications.Application | Select-Object -First 1
+$exe = Join-Path $p.InstallLocation $app.Executable
+[pscustomobject]@{ exe = $exe; packageFamilyName = $p.PackageFamilyName; appId = $app.Id; version = $p.Version } | ConvertTo-Json -Compress
+`;
+    const out = runPowerShell(script, 10000).trim();
+    if (!out) return null;
+    const info = JSON.parse(out);
+    if (info?.exe && existsSync(info.exe)) return info;
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 export async function launch({ port, kill_existing } = {}) {
   const cdpPort = port || 9222;
   const killFirst = kill_existing !== false;
@@ -192,7 +232,7 @@ export async function launch({ port, kill_existing } = {}) {
   if (!tvPath) {
     try {
       const cmd = platform === 'win32' ? 'where TradingView.exe' : 'which tradingview';
-      tvPath = execSync(cmd, { timeout: 3000 }).toString().trim().split('\n')[0];
+      tvPath = execSync(cmd, { timeout: 3000, stdio: ['ignore', 'pipe', 'ignore'] }).toString().trim().split('\n')[0];
       if (tvPath && !existsSync(tvPath)) tvPath = null;
     } catch { /* ignore */ }
   }
@@ -207,8 +247,15 @@ export async function launch({ port, kill_existing } = {}) {
     } catch { /* ignore */ }
   }
 
-  if (!tvPath) {
-    throw new Error(`TradingView not found on ${platform}. Searched: ${candidates.join(', ')}. Launch manually with: /path/to/TradingView --remote-debugging-port=${cdpPort}`);
+  // Windows fallback: a Microsoft Store (MSIX) install has no plain .exe on PATH.
+  let storePkg = null;
+  if (!tvPath && platform === 'win32') {
+    storePkg = detectWindowsStorePackage();
+  }
+
+  if (!tvPath && !storePkg) {
+    const extra = platform === 'win32' ? ' No Microsoft Store (MSIX) package matched "*TradingView*" either.' : '';
+    throw new Error(`TradingView not found on ${platform}. Searched: ${candidates.join(', ')}.${extra} Launch manually with: /path/to/TradingView --remote-debugging-port=${cdpPort}`);
   }
 
   if (killFirst) {
@@ -219,8 +266,37 @@ export async function launch({ port, kill_existing } = {}) {
     } catch { /* may not be running */ }
   }
 
-  const child = spawn(tvPath, [`--remote-debugging-port=${cdpPort}`], { detached: true, stdio: 'ignore' });
-  child.unref();
+  let pid = null;
+  let launchMethod;
+  if (storePkg) {
+    // MSIX app: launch through the package context so it keeps its identity
+    // (and your TradingView login). Args reach the underlying Electron/Chromium.
+    const launchScript = `
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+Invoke-CommandInDesktopPackage -PackageFamilyName '${storePkg.packageFamilyName}' -AppId '${storePkg.appId}' -Command '${storePkg.exe}' -Args '--remote-debugging-port=${cdpPort}'
+`;
+    try {
+      runPowerShell(launchScript, 15000);
+      launchMethod = 'msix-package-context';
+    } catch {
+      // Fallback: run the package exe directly — enables CDP but loses package identity.
+      const child = spawn(storePkg.exe, [`--remote-debugging-port=${cdpPort}`], { detached: true, stdio: 'ignore' });
+      child.unref();
+      pid = child.pid;
+      launchMethod = 'msix-direct-exe-fallback';
+    }
+  } else {
+    const child = spawn(tvPath, [`--remote-debugging-port=${cdpPort}`], { detached: true, stdio: 'ignore' });
+    child.unref();
+    pid = child.pid;
+    launchMethod = 'spawn';
+  }
+
+  const binary = storePkg ? storePkg.exe : tvPath;
+  const pkgInfo = storePkg
+    ? { family_name: storePkg.packageFamilyName, app_id: storePkg.appId, version: storePkg.version }
+    : undefined;
 
   for (let i = 0; i < 15; i++) {
     await new Promise(r => setTimeout(r, 1000));
@@ -236,7 +312,8 @@ export async function launch({ port, kill_existing } = {}) {
       if (ready) {
         const info = JSON.parse(ready);
         return {
-          success: true, platform, binary: tvPath, pid: child.pid,
+          success: true, platform, binary, pid,
+          launch_method: launchMethod, package: pkgInfo,
           cdp_port: cdpPort, cdp_url: `http://localhost:${cdpPort}`,
           browser: info.Browser, user_agent: info['User-Agent'],
         };
@@ -245,7 +322,8 @@ export async function launch({ port, kill_existing } = {}) {
   }
 
   return {
-    success: true, platform, binary: tvPath, pid: child.pid, cdp_port: cdpPort, cdp_ready: false,
+    success: true, platform, binary, pid, launch_method: launchMethod, package: pkgInfo,
+    cdp_port: cdpPort, cdp_ready: false,
     warning: 'TradingView launched but CDP not responding yet. It may still be loading. Try tv_health_check in a few seconds.',
   };
 }

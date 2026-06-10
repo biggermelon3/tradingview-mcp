@@ -4,3 +4,12 @@ scripts/current.pine
 temp_*
 *.log
 discovery-log.json
+
+# Claude Code working memory (local only)
+memory/
+
+# Personal/WIP Pine scripts (local only)
+macd_v4_source.pine
+macd_v6_source.pine
+macd_v7_improved.pine
+mtf_resonance.pine

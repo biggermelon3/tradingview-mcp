@@ -34,24 +34,36 @@ export async function openPanel({ panel, action }) {
     const widgetName = panel === 'pine-editor' ? 'pine-editor' : 'backtesting';
     const result = await evaluate(`
       (function() {
-        var bwb = window.TradingView && window.TradingView.bottomWidgetBar;
-        if (!bwb) return { error: 'bottomWidgetBar not available' };
         var panel = ${JSON.stringify(panel)};
         var widgetName = ${JSON.stringify(widgetName)};
         var action = ${JSON.stringify(action)};
+        var bwb = window.TradingView && window.TradingView.bottomWidgetBar;
         var bottomArea = document.querySelector('[class*="layout__area--bottom"]');
         var isOpen = !!(bottomArea && bottomArea.offsetHeight > 50);
-        if (panel === 'pine-editor') { var monacoEl = document.querySelector('.monaco-editor.pine-editor-monaco'); isOpen = isOpen && !!monacoEl; }
-        if (panel === 'strategy-tester') { var stratPanel = document.querySelector('[data-name="backtesting"]') || document.querySelector('[class*="strategyReport"]'); isOpen = isOpen && !!(stratPanel && stratPanel.offsetParent); }
-        var performed = 'none';
-        if (action === 'open' || (action === 'toggle' && !isOpen)) {
-          if (panel === 'pine-editor') { if (typeof bwb.activateScriptEditorTab === 'function') bwb.activateScriptEditorTab(); else if (typeof bwb.showWidget === 'function') bwb.showWidget(widgetName); }
-          else { if (typeof bwb.showWidget === 'function') bwb.showWidget(widgetName); }
-          performed = 'opened';
-        } else if (action === 'close' || (action === 'toggle' && isOpen)) {
-          if (typeof bwb.hideWidget === 'function') bwb.hideWidget(widgetName);
-          performed = 'closed';
+        // The .monaco-editor element persists in the DOM even when the panel is
+        // collapsed, so check actual visibility (size/offsetParent), not mere presence.
+        if (panel === 'pine-editor') { var me = document.querySelector('.monaco-editor.pine-editor-monaco'); isOpen = !!(me && me.offsetParent && me.offsetHeight > 30); }
+        if (panel === 'strategy-tester') { var stratPanel = document.querySelector('[data-name="backtesting"]') || document.querySelector('[class*="strategyReport"]'); isOpen = !!(stratPanel && stratPanel.offsetParent); }
+        // TV 3.2.0 has no bwb.showWidget/activateScriptEditorTab — use the real toggle
+        // button, falling back to the legacy bottomWidgetBar API for older builds.
+        function toggleBtn() {
+          if (panel === 'pine-editor') return document.querySelector('[data-name="pine-dialog-button"]') || document.querySelector('[aria-label="Pine"]');
+          return document.querySelector('[data-name="backtesting-open-strategy-tester"]') || document.querySelector('[aria-label="Strategy Tester"]');
         }
+        function doToggle(open) {
+          var b = toggleBtn();
+          if (b) { b.click(); return true; }
+          if (bwb) {
+            if (open && panel === 'pine-editor' && typeof bwb.activateScriptEditorTab === 'function') { bwb.activateScriptEditorTab(); return true; }
+            if (open && typeof bwb.showWidget === 'function') { bwb.showWidget(widgetName); return true; }
+            if (!open && typeof bwb.hideWidget === 'function') { bwb.hideWidget(widgetName); return true; }
+          }
+          return false;
+        }
+        var performed = 'none';
+        if ((action === 'open' || action === 'toggle') && !isOpen) { performed = doToggle(true) ? 'opened' : 'none'; }
+        else if ((action === 'close' || action === 'toggle') && isOpen) { performed = doToggle(false) ? 'closed' : 'none'; }
+        else { performed = isOpen ? 'already_open' : 'already_closed'; }
         return { was_open: isOpen, performed: performed };
       })()
     `);

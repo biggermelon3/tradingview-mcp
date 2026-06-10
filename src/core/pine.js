@@ -8,30 +8,52 @@ import { evaluate, evaluateAsync, getClient } from '../connection.js';
 // ── Monaco finder (injected into TV page) ──
 const FIND_MONACO = `
   (function findMonacoEditor() {
-    var container = document.querySelector('.monaco-editor.pine-editor-monaco');
-    if (!container) return null;
-    var el = container;
-    var fiberKey;
-    for (var i = 0; i < 20; i++) {
-      if (!el) break;
-      fiberKey = Object.keys(el).find(function(k) { return k.startsWith('__reactFiber$'); });
+    function isEditor(o){ return o && typeof o==='object' && typeof o.getValue==='function' && typeof o.setValue==='function' && typeof o.getModel==='function'; }
+    var els = document.querySelectorAll('.monaco-editor.pine-editor-monaco');
+    if (!els.length) return null;
+    // Prefer the editable code editor (standalone/showUnused) over the read-only logs editor.
+    var container = null;
+    for (var c = 0; c < els.length; c++) { if (/standalone|showUnused/.test(els[c].className)) { container = els[c]; break; } }
+    if (!container) container = els[0];
+    var el = container, fiberKey;
+    for (var i = 0; i < 20 && el; i++) {
+      fiberKey = Object.keys(el).find(function(k) { return k.indexOf('__reactFiber$') === 0; });
       if (fiberKey) break;
       el = el.parentElement;
     }
     if (!fiberKey) return null;
-    var current = el[fiberKey];
-    for (var d = 0; d < 15; d++) {
-      if (!current) break;
-      if (current.memoizedProps && current.memoizedProps.value && current.memoizedProps.value.monacoEnv) {
-        var env = current.memoizedProps.value.monacoEnv;
-        if (env.editor && typeof env.editor.getEditors === 'function') {
-          var editors = env.editor.getEditors();
-          if (editors.length > 0) return { editor: editors[0], env: env };
+    var current = el[fiberKey], env = null, refEditor = null;
+    for (var d = 0; d < 50 && current; d++) {
+      // monacoEnv carries the static editor namespace (getModelMarkers, getEditors) used by error checks.
+      if (!env && current.memoizedProps && current.memoizedProps.value && current.memoizedProps.value.monacoEnv) {
+        var e = current.memoizedProps.value.monacoEnv;
+        if (e.editor && typeof e.editor.getEditors === 'function') env = e;
+      }
+      // The editor instance is also held in a React hook ref — kept as a cold-mount fallback.
+      if (!refEditor) {
+        var ms = current.memoizedState, hop = 0;
+        while (ms && hop < 15) {
+          if (isEditor(ms.memoizedState)) { refEditor = ms.memoizedState; break; }
+          if (ms.memoizedState && isEditor(ms.memoizedState.current)) { refEditor = ms.memoizedState.current; break; }
+          ms = ms.next; hop++;
         }
       }
+      if (env && refEditor) break;
       current = current.return;
     }
-    return null;
+    // Prefer the editor registered in monacoEnv — its getModel()/markers are reliable;
+    // pick the editable code editor by dom class. Fall back to the React hook ref only
+    // when getEditors() hasn't populated yet (early cold mount).
+    var editor = null;
+    if (env) {
+      try {
+        var eds = env.editor.getEditors();
+        for (var j = 0; j < eds.length; j++) { try { if (eds[j].getDomNode && /standalone|showUnused/.test(eds[j].getDomNode().className)) { editor = eds[j]; break; } } catch(_){} }
+        if (!editor && eds.length) editor = eds[0];
+      } catch(_){}
+    }
+    if (!editor) editor = refEditor;
+    return editor ? { editor: editor, env: env } : null;
   })()
 `;
 
@@ -40,35 +62,45 @@ const FIND_MONACO = `
  * Returns true if editor is accessible, false on timeout.
  */
 export async function ensurePineEditorOpen() {
-  const already = await evaluate(`
-    (function() {
-      var m = ${FIND_MONACO};
-      return m !== null;
-    })()
-  `);
-  if (already) return true;
+  // NOTE: assign to a var first — placing the multi-line FIND_MONACO directly after
+  // `return` triggers JS automatic-semicolon-insertion (return;), which always yields false.
+  const isReady = () => evaluate(`(function() { var m = ${FIND_MONACO}; return m !== null; })()`).catch(() => false);
+  const panelPresent = () => evaluate(`!!document.querySelector('.monaco-editor.pine-editor-monaco')`).catch(() => false);
 
-  await evaluate(`
+  // Click the Pine Editor toggle. TV 3.2.0 exposes it as
+  // [data-name="pine-dialog-button"] / [aria-label="Pine"]; older builds used
+  // bottomWidgetBar.activateScriptEditorTab/showWidget (kept as a fallback).
+  const clickToggle = () => evaluate(`
     (function() {
+      var btn = document.querySelector('[data-name="pine-dialog-button"]')
+        || document.querySelector('[aria-label="Pine"]')
+        || document.querySelector('[data-name="scripteditor"]');
+      if (btn) { btn.click(); return 'button'; }
       var bwb = window.TradingView && window.TradingView.bottomWidgetBar;
-      if (!bwb) return;
-      if (typeof bwb.activateScriptEditorTab === 'function') bwb.activateScriptEditorTab();
-      else if (typeof bwb.showWidget === 'function') bwb.showWidget('pine-editor');
+      if (bwb) {
+        if (typeof bwb.activateScriptEditorTab === 'function') { bwb.activateScriptEditorTab(); return 'bwb.activateScriptEditorTab'; }
+        if (typeof bwb.showWidget === 'function') { bwb.showWidget('pine-editor'); return 'bwb.showWidget'; }
+      }
+      return null;
     })()
-  `);
+  `).catch(() => null);
 
-  await evaluate(`
-    (function() {
-      var btn = document.querySelector('[aria-label="Pine"]')
-        || document.querySelector('[data-name="pine-dialog-button"]');
-      if (btn) btn.click();
-    })()
-  `);
+  // Flicker-tolerant fast path: the React fiber walk can transiently miss while the
+  // editor re-renders, so retry a few times before concluding it isn't open.
+  for (let k = 0; k < 5; k++) {
+    if (await isReady()) return true;
+    await new Promise(r => setTimeout(r, 150));
+  }
 
-  for (let i = 0; i < 50; i++) {
+  // Open the editor ONLY if its element is genuinely absent. If the element is
+  // present but the fiber walk hasn't settled, do NOT click — clicking the toggle
+  // would close the already-open editor. Just keep polling (up to ~45s) for the
+  // mount/re-render to stabilize; Monaco's first cold mount is slow.
+  let toggled = false;
+  for (let i = 0; i < 225; i++) {
+    if (await isReady()) return true;
+    if (!toggled && !(await panelPresent())) { await clickToggle(); toggled = true; }
     await new Promise(r => setTimeout(r, 200));
-    const ready = await evaluate(`(function() { return ${FIND_MONACO} !== null; })()`);
-    if (ready) return true;
   }
   return false;
 }
@@ -287,23 +319,26 @@ export async function compile() {
 
   const clicked = await evaluate(`
     (function() {
-      var btns = document.querySelectorAll('button');
+      // TV 3.2.0 renders button labels doubled ("Add to chartAdd to chart"); collapse exact doubles.
+      function norm(s){ s=(s||'').trim(); if(s.length%2===0){var h=s.slice(0,s.length/2); if(h===s.slice(s.length/2))return h;} return s; }
+      var btns = document.querySelectorAll('button, [role="button"]');
       var fallback = null;
       var saveBtn = null;
       for (var i = 0; i < btns.length; i++) {
-        var text = btns[i].textContent.trim();
-        if (/save and add to chart/i.test(text)) {
+        if (btns[i].offsetParent === null) continue;
+        var text = norm(btns[i].textContent);
+        if (/^save and add to chart$/i.test(text)) {
           btns[i].click();
           return 'Save and add to chart';
         }
-        if (!fallback && /^(Add to chart|Update on chart)/i.test(text)) {
+        if (!fallback && /^(Add to chart|Update on chart)$/i.test(text)) {
           fallback = btns[i];
         }
-        if (!saveBtn && btns[i].className.indexOf('saveButton') !== -1 && btns[i].offsetParent !== null) {
+        if (!saveBtn && btns[i].className.indexOf('saveButton') !== -1) {
           saveBtn = btns[i];
         }
       }
-      if (fallback) { fallback.click(); return fallback.textContent.trim(); }
+      if (fallback) { fallback.click(); return norm(fallback.textContent); }
       if (saveBtn) { saveBtn.click(); return 'Pine Save'; }
       return null;
     })()
@@ -442,19 +477,22 @@ export async function smartCompile() {
 
   const buttonClicked = await evaluate(`
     (function() {
-      var btns = document.querySelectorAll('button');
+      // TV 3.2.0 renders button labels doubled ("Add to chartAdd to chart"); collapse exact doubles.
+      function norm(s){ s=(s||'').trim(); if(s.length%2===0){var h=s.slice(0,s.length/2); if(h===s.slice(s.length/2))return h;} return s; }
+      var btns = document.querySelectorAll('button, [role="button"]');
       var addBtn = null;
       var updateBtn = null;
       var saveBtn = null;
       for (var i = 0; i < btns.length; i++) {
-        var text = btns[i].textContent.trim();
-        if (/save and add to chart/i.test(text)) {
+        if (btns[i].offsetParent === null) continue;
+        var text = norm(btns[i].textContent);
+        if (/^save and add to chart$/i.test(text)) {
           btns[i].click();
           return 'Save and add to chart';
         }
         if (!addBtn && /^add to chart$/i.test(text)) addBtn = btns[i];
         if (!updateBtn && /^update on chart$/i.test(text)) updateBtn = btns[i];
-        if (!saveBtn && btns[i].className.indexOf('saveButton') !== -1 && btns[i].offsetParent !== null) saveBtn = btns[i];
+        if (!saveBtn && btns[i].className.indexOf('saveButton') !== -1) saveBtn = btns[i];
       }
       if (addBtn) { addBtn.click(); return 'Add to chart'; }
       if (updateBtn) { updateBtn.click(); return 'Update on chart'; }

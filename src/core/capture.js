@@ -13,7 +13,19 @@ export async function captureScreenshot({ region, filename, method } = {}) {
   mkdirSync(SCREENSHOT_DIR, { recursive: true });
 
   const ts = new Date().toISOString().replace(/[:.]/g, '-');
-  const fname = (filename || `tv_${region}_${ts}`).replace(/[\/\\]/g, '_');
+  let baseName = filename;
+  if (!baseName) {
+    // Name the file after the current symbol; fall back to region, then "full".
+    let symbol = null;
+    try {
+      symbol = await evaluate(`(function(){ try { return window.TradingViewApi._activeChartWidgetWV.value().symbol(); } catch(e){ return null; } })()`);
+    } catch { /* connection not ready — fall back below */ }
+    const slug = symbol
+      ? String(symbol).replace(/[^a-zA-Z0-9]+/g, '_').replace(/^_+|_+$/g, '')
+      : (region || 'full');
+    baseName = `tv_${slug}_${ts}`;
+  }
+  const fname = baseName.replace(/[\/\\]/g, '_');
   const filePath = join(SCREENSHOT_DIR, `${fname}.png`);
 
   if (method === 'api') {
