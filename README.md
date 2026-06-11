@@ -2,6 +2,9 @@
 
 Personal AI assistant for your TradingView Desktop charts. Connects Claude Code to your locally running TradingView app via Chrome DevTools Protocol for AI-assisted chart analysis, Pine Script development, and workflow automation.
 
+> [!NOTE]
+> **This is an optimized fork** maintained by [@biggermelon3](https://github.com/biggermelon3/tradingview-mcp), based on the original [tradesdontlie/tradingview-mcp](https://github.com/tradesdontlie/tradingview-mcp). It adds Windows Store (MSIX) launch support and TradingView 3.2.0 fixes — see [What's Improved in This Fork](#whats-improved-in-this-fork).
+
 > [!WARNING]
 > **This tool is not affiliated with, endorsed by, or associated with TradingView Inc.** It interacts with your locally running TradingView Desktop application via Chrome DevTools Protocol. Review the [Disclaimer](#disclaimer) before use.
 
@@ -13,6 +16,22 @@ Personal AI assistant for your TradingView Desktop charts. Connects Claude Code 
 
 > [!CAUTION]
 > This tool accesses undocumented internal TradingView APIs via the Electron debug interface. These can change or break without notice in any TradingView update. Pin your TradingView Desktop version if stability matters to you.
+
+## What's Improved in This Fork
+
+This fork adds fixes and quality-of-life improvements on top of the upstream project, tested against **TradingView Desktop 3.2.0 on Windows**:
+
+- **Windows Store (MSIX) launch support** — `tv_launch` now detects and launches the Microsoft Store build of TradingView (which has no plain `.exe` on `PATH`) through its package context, so the CDP debug port works out of the box without a manual launch.
+- **TradingView 3.2.0 UI compatibility** — fixed opening/closing the Pine Editor and Strategy Tester panels using the current toggle buttons (the older `bottomWidgetBar` API was removed in 3.2.0), with a fallback to the legacy API for older builds.
+- **More robust Pine Editor access** — reworked the Monaco editor discovery so the `pine_*` tools reliably find the editable code editor on 3.2.0, including a cold-mount fallback when the editor hasn't fully initialized.
+- **Symbol-named screenshots** — `capture_screenshot` now names files after the active chart symbol (e.g. `tv_COMEX_SI1_*.png`) instead of a generic region name, so a folder of captures is easy to scan.
+
+To pull future updates from the original project:
+
+```bash
+git remote add upstream https://github.com/tradesdontlie/tradingview-mcp.git
+git fetch upstream
+```
 
 ## How It Works (and why it's safe to run)
 
@@ -72,7 +91,7 @@ Gives your AI assistant eyes and hands on your own chart:
 
 Paste this into Claude Code and it will handle the rest:
 
-> Install the TradingView MCP server. Clone https://github.com/tradesdontlie/tradingview-mcp.git, run npm install, add it to my MCP config at ~/.claude/.mcp.json, and launch TradingView with the debug port. Then verify the connection with tv_health_check.
+> Install the TradingView MCP server. Clone https://github.com/biggermelon3/tradingview-mcp.git, run npm install, add it to my MCP config at ~/.claude/.mcp.json, and launch TradingView with the debug port. Then verify the connection with tv_health_check.
 
 Or follow the manual steps below.
 
@@ -81,7 +100,7 @@ Or follow the manual steps below.
 ### 1. Install
 
 ```bash
-git clone https://github.com/tradesdontlie/tradingview-mcp.git
+git clone https://github.com/biggermelon3/tradingview-mcp.git
 cd tradingview-mcp
 npm install
 ```
